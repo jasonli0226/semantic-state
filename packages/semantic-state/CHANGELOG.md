@@ -17,6 +17,9 @@ breaking changes are listed under **Changed** or **Removed**.
   IndexedDB, so a reload embeds only new or edited items. `clearVectorCache()` (root entry) deletes it, e.g. on
   logout after `store.dispose()`. With `emitVectors`, cache hits are posted as `embedded` with `cached: true`.
   ([#10](https://github.com/jasonli0226/semantic-state/issues/10))
+- `store.retryEmbedding()` restarts embedding that a failure stopped, and `embedding.error`
+  (`{ reason: 'embedder' | 'config', message }`) reports the failure until those items have vectors.
+  ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
 
 ### Changed
 
@@ -25,8 +28,14 @@ breaking changes are listed under **Changed** or **Removed**.
 - While items are first being embedded, `useSemantic` applies the commit policy without hysteresis, then commits
   the first ranking made with every item embedded once, whatever the policy, so the first load never stays on a
   partial ranking.
+- A `score` or `features` that throws during the embedding job no longer sets `status: 'error'`. The job stops
+  with `embedding.error.reason === 'config'` and the items stay queued. ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
 
 ### Fixed
+
+- A failed item embed no longer drops the queue silently. The items stay queued, the failure stays on
+  `embedding` even after a later query embeds, and `retryEmbedding()` or an `upsert` resumes the job. A successful
+  embed after a failure reports `modelReady` again. ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
 
 - Clicks, similar-item requests and weight changes no longer wait for a search query's embedding. The worker
   embeds queries outside its message queue, so a slow or hung model download holds up only that query's results;

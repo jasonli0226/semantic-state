@@ -11,6 +11,8 @@ export type ToWorker<T> =
   | { readonly type: 'unwatch'; readonly query: string }
   | { readonly type: 'weights'; readonly weights: Weights }
   | { readonly type: 'similar'; readonly id: Id; readonly k: number }
+  /** Restart embedding items whose last batch failed. No-op when nothing is stalled. */
+  | { readonly type: 'retryEmbedding' }
 
 export interface ResultRow<T> extends Scored {
   readonly item: T
@@ -44,6 +46,8 @@ export type FromWorker<T> =
   | { readonly type: 'modelError'; readonly message: string }
   /** Background item embedding: `done` of `total` queued items have vectors. `done === total` ends the job. */
   | { readonly type: 'embedProgress'; readonly done: number; readonly total: number }
+  /** Embedding stopped with items still queued, until a retry or upsert restarts it. `config`: `score` or `features` threw. */
+  | { readonly type: 'embedFailed'; readonly done: number; readonly total: number; readonly reason: 'embedder' | 'config'; readonly message: string }
   | { readonly type: 'error'; readonly message: string }
   | { readonly type: 'results'; readonly query: string; readonly result: QueryResult<T> }
   | { readonly type: 'similar'; readonly id: Id; readonly k: number; readonly results: readonly ResultRow<T>[] }

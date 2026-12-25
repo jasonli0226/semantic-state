@@ -98,6 +98,22 @@ describe('useSemantic', () => {
     expect(hook.current.pending.movedUp).toBeGreaterThan(0)
   })
 
+  it('keeps results partial during a stall and commits the first complete ranking after a retry', () => {
+    const { emit, wrapper } = setup()
+    const { result: hook } = renderHook(() => useSemantic<Doc>('cats', { commit: 'manual' }), { wrapper })
+    const order = () => hook.current.beliefs.map((b) => b.value.id)
+    emit({ type: 'embedProgress', done: 0, total: 2 })
+    emit({ type: 'results', query: 'cats', result: result([[docA, 0.9], [docB, 0.2]]) })
+    emit({ type: 'embedFailed', done: 1, total: 2, reason: 'embedder', message: 'offline' })
+    emit({ type: 'results', query: 'cats', result: result([[docA, 0.1], [docB, 0.9]]) }) // re-ranked on the failure: still partial
+    expect(hook.current.embedding?.error?.reason).toBe('embedder')
+    expect(order()).toEqual(['a', 'b'])
+    emit({ type: 'embedProgress', done: 1, total: 2 }) // retried
+    emit({ type: 'embedProgress', done: 2, total: 2 })
+    emit({ type: 'results', query: 'cats', result: result([[docA, 0.1], [docB, 0.9]]) }) // the first complete ranking
+    expect(order()).toEqual(['b', 'a'])
+  })
+
   it('places the first complete ranking by its own scores, not ones held from partial results', () => {
     const { emit, wrapper } = setup()
     const { result: hook } = renderHook(() => useSemantic<Doc>('cats', { commit: 'manual', hysteresis: 0.05 }), { wrapper })

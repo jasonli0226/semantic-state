@@ -51,6 +51,26 @@ describe('semantic store', () => {
     expect(store.getServerSnapshot().embedding).toBeNull()
   })
 
+  it('keeps a failed embedding job on the snapshot until a job makes progress again', () => {
+    const { worker, emit } = fakeWorker()
+    const store = createSemanticStore(worker)
+    emit({ type: 'embedProgress', done: 0, total: 6 })
+    emit({ type: 'embedFailed', done: 2, total: 6, reason: 'embedder', message: 'offline' })
+    expect(store.getSnapshot().embedding).toEqual({ done: 2, total: 6, error: { reason: 'embedder', message: 'offline' } })
+    emit({ type: 'modelReady' }) // a query embedded fine: the items are still stalled
+    expect(store.getSnapshot().embedding?.error?.message).toBe('offline')
+    emit({ type: 'embedProgress', done: 2, total: 6 }) // retried
+    expect(store.getSnapshot().embedding).toEqual({ done: 2, total: 6 })
+    emit({ type: 'embedProgress', done: 6, total: 6 })
+    expect(store.getSnapshot().embedding).toBeNull()
+  })
+
+  it('sends retryEmbedding to the worker', () => {
+    const { worker, sent } = fakeWorker()
+    createSemanticStore(worker).retryEmbedding()
+    expect(sent).toEqual([{ type: 'retryEmbedding' }])
+  })
+
   it('reference-counts watched queries', () => {
     const { worker, sent } = fakeWorker()
     const store = createSemanticStore(worker)

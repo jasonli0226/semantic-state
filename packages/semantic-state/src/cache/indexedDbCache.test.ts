@@ -81,6 +81,22 @@ describe('indexedDbVectorCache', () => {
     expect((await two.get([['a', 'fire']])).get('a')).toEqual(v(0, 1))
   })
 
+  it('delete() removes only the given ids of its own model', async () => {
+    const one = indexedDbVectorCache({ model: 'm1' })
+    const two = indexedDbVectorCache({ model: 'm2' })
+    await one.set([[1, 'fire', v(1, 0)], ['x', 'water', v(0, 1)]])
+    await two.set([[1, 'fire', v(1, 0)], ['x', 'water', v(0, 1)]])
+    await one.delete!([1])
+    expect([...(await one.get([[1, 'fire'], ['x', 'water']])).keys()]).toEqual(['x'])
+    expect([...(await two.get([[1, 'fire'], ['x', 'water']])).keys()]).toEqual([1, 'x'])
+  })
+
+  it('delete() with no ids does not open the database', async () => {
+    const open = vi.spyOn(indexedDB, 'open')
+    await indexedDbVectorCache({ model: 'm' }).delete!([])
+    expect(open).not.toHaveBeenCalled()
+  })
+
   it('clearVectorCache removes every model', async () => {
     const one = indexedDbVectorCache({ model: 'm1' })
     const two = indexedDbVectorCache({ model: 'm2' })

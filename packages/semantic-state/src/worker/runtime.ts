@@ -35,6 +35,8 @@ export interface SemanticWorkerConfig<T> {
   readonly emitVectors?: boolean
   /** Items per embed() call. Between batches the worker handles other messages and re-ranks. Default 32. */
   readonly embedBatchSize?: number
+  /** Query vectors kept for re-watched queries (least recently used dropped first). Default 200. */
+  readonly queryCacheSize?: number
 }
 
 export interface WorkerPort<T> {
@@ -48,6 +50,7 @@ export interface RuntimeDeps {
 
 const DEFAULT_LIMIT = 40
 const DEFAULT_EMBED_BATCH = 32
+const DEFAULT_QUERY_CACHE_SIZE = 200
 /** During an embed job, re-rank at most this often (the first batch and the end always rank). */
 const RANK_THROTTLE_MS = 250
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -59,6 +62,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   const lanes = config.lanes ?? config.interests.mode === 'multi'
   const limit = config.resultLimit ?? DEFAULT_LIMIT
   const batchSize = Number.isFinite(config.embedBatchSize) ? Math.max(1, Math.floor(config.embedBatchSize!)) : DEFAULT_EMBED_BATCH
+  const queryCacheSize = Number.isFinite(config.queryCacheSize) && config.queryCacheSize! >= 1 ? Math.floor(config.queryCacheSize!) : DEFAULT_QUERY_CACHE_SIZE
 
   let items = new Map<Id, T>()
   let vectors = new Map<Id, Vec>()
@@ -70,7 +74,8 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   let weights: Weights = config.weights ?? { text: 1 }
   /** 'embedding': the query's vector is on its way (see embedQuery); until then it ranks by interests only. */
   const queries = new Map<string, Vec | null | 'embedding'>()
-  const queryCache = new Map<string, Vec>()
+  /** Least recently used first. Only rememberQuery writes it. */
+  let queryCache = new Map<string, Vec>()
   const queryEmbeds = new Map<string, Promise<void>>()
   /** Cache writes in flight; only `idle()` waits for them. */
   let writes = new Set<Promise<void>>()
@@ -151,6 +156,33 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     const write = Promise.resolve()
       .then(() => cache.set(entries))
       .catch((error: unknown) => console.warn(`[semantic-state] vector cache write failed: ${errorMessage(error)}`))
+    writes = new Set([...writes, write])
+    void write.then(() => {
+      writes = new Set([...writes].filter((w) => w !== write))
+    })
+  }
+
+  /**
+   * Frees what is held for ids that are no longer items. A current interest keeps its vector and text (it still
+   * steers ranking, and re-adding it costs nothing); precomputed vectors are a fixed set and always stay.
+   */
+  function prune() {
+    const interests = new Set(attention.interests.map((i) => i.id))
+    const wanted = (id: Id) => items.has(id) || interests.has(id)
+    vectors = new Map([...vectors].filter(([id]) => wanted(id) || precomputedIds.has(id)))
+    // A precomputed id keeps its text too: without it, sourceOf would treat a re-embedded (edited) vector as precomputed.
+    embeddedText = new Map([...embeddedText].filter(([id]) => wanted(id) || precomputedIds.has(id)))
+    attention = { ...attention, interacted: new Set([...attention.interacted].filter(wanted)) }
+  }
+
+  /** Outside the queue, after the cache writes already in flight: a write for a removed id must not land after its delete. */
+  function deleteFromCache(ids: readonly Id[]) {
+    const cache = config.vectorCache
+    if (!cache?.delete || ids.length === 0) return
+    const earlier = [...writes]
+    const write = Promise.allSettled(earlier)
+      .then(() => cache.delete!(ids))
+      .catch((error: unknown) => console.warn(`[semantic-state] vector cache delete failed: ${errorMessage(error)}`))
     writes = new Set([...writes, write])
     void write.then(() => {
       writes = new Set([...writes].filter((w) => w !== write))
@@ -336,11 +368,18 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     if (stall !== null && pending.size > 0) startJob()
   }
 
+  function rememberQuery(query: string, vector: Vec) {
+    const others = [...queryCache].filter(([q]) => q !== query)
+    const kept = others.slice(others.length - (queryCacheSize - 1)) // not slice(-n): -0 would keep everything
+    queryCache = new Map([...kept, [query, vector]])
+  }
+
   /** Returns true when the query still needs embedding; it is ranked once its vector arrives. */
   function watch(query: string): boolean {
     if (queries.has(query)) return false
     const known = query === '' ? null : queryCache.get(query)
     if (known !== undefined) {
+      if (known !== null) rememberQuery(query, known)
       queries.set(query, known)
       return false
     }
@@ -357,7 +396,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     let vector: Vec | null = null
     try {
       ;[vector] = await embed([query])
-      queryCache.set(query, vector)
+      rememberQuery(query, vector)
       if (config.emitVectors) post({ type: 'queryEmbedded', query, vector })
     } catch (error) {
       modelError(error)
@@ -422,31 +461,41 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
       }
       case 'remove': {
         const gone = new Set(message.ids)
+        const removed = message.ids.filter((id) => items.has(id))
         items = new Map([...items].filter(([id]) => !gone.has(id)))
         pending = new Set([...pending].filter((id) => !gone.has(id)))
+        prune()
+        deleteFromCache(removed)
         clearStallIfEmpty()
         refreshFeatures()
         break
       }
       case 'reset': {
         const hits = await fromCache(message.items)
-        // Vectors stay cached, so re-adding the same items costs no embedding.
+        // Items left out are freed like removed ones; items re-added keep their vectors (pruned only after the upsert).
+        const kept = new Set(message.items.map(config.id))
+        const leftOut = [...items.keys()].filter((id) => !kept.has(id))
         items = new Map()
         attention = EMPTY_ATTENTION
-        const kept = new Set(message.items.map(config.id))
         pending = new Set([...pending].filter((id) => kept.has(id)))
         clearStallIfEmpty()
-        if (upsert(message.items, hits)) return
+        const queued = upsert(message.items, hits)
+        prune()
+        deleteFromCache(leftOut)
+        if (queued) return
         break
       }
       case 'interact':
         attention = recordInteraction(attention, message.id, message.kind, vectors.get(message.id), config.interests)
+        prune() // an interest that decayed out may have been the last hold on a removed item
         break
       case 'forget':
         attention = forgetInteraction(attention, message.id)
+        prune()
         break
       case 'clearInterests':
         attention = EMPTY_ATTENTION
+        prune()
         break
       case 'watch':
         if (watch(message.query)) return

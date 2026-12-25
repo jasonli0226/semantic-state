@@ -108,6 +108,8 @@ export function useSimilar<T>(id: Id | null, k = 6): readonly ResultRow<T>[] | n
   useEffect(() => {
     if (id !== null && status === 'ready') store.requestSimilar(id, k)
   }, [store, id, k, status, weights])
+  // The store drops old results to stay bounded, but never one a mounted hook holds.
+  useEffect(() => (id === null ? undefined : store.holdSimilar(id, k)), [store, id, k])
   return id === null ? null : (snapshot.similar[similarKey(id, k)] ?? null)
 }
 

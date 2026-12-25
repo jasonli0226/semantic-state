@@ -90,7 +90,7 @@ Spread `panelProps` on the list: pointer and keyboard activity inside it holds t
 | **Scorer** | `score(input)` combines `querySim`, `interest`, `history`, `interacted` into `{ score, confidence, reason }` — add deadlines, boosts or penalties here. Default: 60/40 query/interest blend. |
 | **Grouping** | `group: { key: (item) => familyId }` or `group: { duplicates: { threshold } }` folds results; `Belief.groupExtras` says how many were folded. |
 | **Precomputed vectors** | `precomputed: () => fetchVectorFile(vectorsUrl, metaUrl)` — build-time embeddings, so a large static catalogue needs no model until the user types a search. |
-| **Vector cache** | `vectorCache: indexedDbVectorCache({ model })` keeps item vectors in IndexedDB between visits: on a reload, items whose text is unchanged skip embedding (no progress, no model load for items). Pass the same `model` string the embedder uses. On a full hit with no query that needs embedding, the model never loads, so `model.status` stays `'idle'`: gate UI on `status` and results, not on the model. |
+| **Vector cache** | `vectorCache: indexedDbVectorCache({ model })` keeps item vectors in IndexedDB between visits: on a reload, items whose text is unchanged skip embedding (no progress, no model load for items). Pass the same `model` string the embedder uses. On a full hit with no query that needs embedding, the model never loads, so `model.status` stays `'idle'`: gate UI on `status` and results, not on the model. `remove` and `reset` delete the rows of the items they drop. A custom `VectorCache` may implement the optional `delete(ids)`; without it, rows for removed items stay. |
 | **Background embedding** | Items without vectors are embedded in batches of `embedBatchSize` (default 32) between other messages: clicks and searches stay responsive, results rank the items embedded so far, and `useSemantic().embedding` reports `{ done, total }`. While the list first fills, the commit policy still applies (without hysteresis), and the first complete ranking is committed once whatever the policy, so the first load never stays on a partial ranking. If a batch fails (say, the model download breaks offline), the items stay queued and `embedding.error` (`{ reason, message }`) is set until a job runs again: `store.retryEmbedding()` restarts it, for example on `window.addEventListener('online', () => store.retryEmbedding())`, and any `upsert` also resumes it. `reason: 'config'` means your `score` or `features` threw during the job; it is logged to the console, and `retryEmbedding()` (after a fix) or an `upsert` with new items resumes it. A throw during the embedding job used to set `status: 'error'` and drop the queue; now `status` stays `'ready'` (a throw while ranking outside a job, e.g. after a click, still sets it). |
 | **Commit policy** | `onIdle` (after the pointer rests ~2 s or leaves), `manual` (`pending` counts + `commit()`), `live`. Hysteresis stops tiny score changes from reordering. |
 
@@ -104,8 +104,8 @@ Spread `panelProps` on the list: pointer and keyboard activity inside it holds t
 | `semantic-state/transformers` | `transformersEmbedder({ model, dtype, batchSize })` — needs `@huggingface/transformers` |
 | `semantic-state/core` | Pure functions: `scoreAll`, `rankForDisplay`, `similarTo`, `defaultScorer`, attention, interests, dedupe, commit planner — for evals and custom scorers |
 
-**Store:** `upsert(items, { vectors? })`, `remove(ids)`, `reset(items)`, `interact(id, kind?)`, `forget(id)`,
-`clearInterests()`, `watch(query)` (ref-counted; hooks do this for you), `setWeights(weights)`, `requestSimilar(id, k)`,
+**Store:** `upsert(items, { vectors? })`, `remove(ids)`, `reset(items)` (items left out are freed like removed ones), `interact(id, kind?)`, `forget(id)`,
+`clearInterests()`, `watch(query)` (ref-counted; hooks do this for you), `setWeights(weights)`, `requestSimilar(id, k)`, `holdSimilar(id, k)` (ref-counted; `useSimilar` does this),
 `retryEmbedding()`, `onEmbedded` / `onQueryEmbedded`, `dispose()`, plus `subscribe` / `getSnapshot` / `getServerSnapshot` for `useSyncExternalStore`.
 
 **`useSemantic(query, { commit, hysteresis, idleMs })`** returns `beliefs`, `interests`, `pending`, `commit`, `pin`,
@@ -160,6 +160,12 @@ More in [docs/use-cases.md](../../docs/use-cases.md).
 ## Limits (v0.1)
 
 - The index is in memory (vectors can be cached in IndexedDB, see above); a linear scan is fine to ~10k items.
+- Memory stays bounded in long-lived tabs. The snapshot keeps the results of the 20 most recently unwatched queries
+  and, beyond the similar-item results a mounted `useSimilar` holds, the 50 most recent ones. The worker keeps `queryCacheSize` query vectors (default 200, least
+  recently used dropped first). `remove` and `reset` free an item's vector, text and interactions, except the vector
+  of an item that is still a current interest (it keeps steering ranking until it decays out or is forgotten) and
+  precomputed vectors. Re-adding a freed item embeds it again. The vector cache row is deleted even when the vector
+  is kept in memory, so the next visit embeds such an item again.
 - With `interests: { mode: 'centroid' }`, a click on an item that has no vector yet (still embedding) does not move the centroid; wait for `embedding === null` if clicks come early.
 - Confidence is uncalibrated — treat it as a display hint.
 - Small embedding models are weak at near-duplicate detection and negation; tune thresholds per dataset.

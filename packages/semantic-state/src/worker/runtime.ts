@@ -35,6 +35,8 @@ export interface SemanticWorkerConfig<T> {
   readonly emitVectors?: boolean
   /** Items per embed() call. Between batches the worker handles other messages and re-ranks. Default 32. */
   readonly embedBatchSize?: number
+  /** Query vectors kept for re-watched queries (least recently used dropped first). Default 200. */
+  readonly queryCacheSize?: number
 }
 
 export interface WorkerPort<T> {
@@ -48,6 +50,7 @@ export interface RuntimeDeps {
 
 const DEFAULT_LIMIT = 40
 const DEFAULT_EMBED_BATCH = 32
+const DEFAULT_QUERY_CACHE_SIZE = 200
 /** During an embed job, re-rank at most this often (the first batch and the end always rank). */
 const RANK_THROTTLE_MS = 250
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -59,6 +62,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   const lanes = config.lanes ?? config.interests.mode === 'multi'
   const limit = config.resultLimit ?? DEFAULT_LIMIT
   const batchSize = Number.isFinite(config.embedBatchSize) ? Math.max(1, Math.floor(config.embedBatchSize!)) : DEFAULT_EMBED_BATCH
+  const queryCacheSize = Number.isFinite(config.queryCacheSize) && config.queryCacheSize! >= 1 ? Math.floor(config.queryCacheSize!) : DEFAULT_QUERY_CACHE_SIZE
 
   let items = new Map<Id, T>()
   let vectors = new Map<Id, Vec>()
@@ -70,7 +74,8 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   let weights: Weights = config.weights ?? { text: 1 }
   /** 'embedding': the query's vector is on its way (see embedQuery); until then it ranks by interests only. */
   const queries = new Map<string, Vec | null | 'embedding'>()
-  const queryCache = new Map<string, Vec>()
+  /** Least recently used first. Only rememberQuery writes it. */
+  let queryCache = new Map<string, Vec>()
   const queryEmbeds = new Map<string, Promise<void>>()
   /** Cache writes in flight; only `idle()` waits for them. */
   let writes = new Set<Promise<void>>()
@@ -336,11 +341,18 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     if (stall !== null && pending.size > 0) startJob()
   }
 
+  function rememberQuery(query: string, vector: Vec) {
+    const others = [...queryCache].filter(([q]) => q !== query)
+    const kept = others.slice(others.length - (queryCacheSize - 1)) // not slice(-n): -0 would keep everything
+    queryCache = new Map([...kept, [query, vector]])
+  }
+
   /** Returns true when the query still needs embedding; it is ranked once its vector arrives. */
   function watch(query: string): boolean {
     if (queries.has(query)) return false
     const known = query === '' ? null : queryCache.get(query)
     if (known !== undefined) {
+      if (known !== null) rememberQuery(query, known)
       queries.set(query, known)
       return false
     }
@@ -357,7 +369,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     let vector: Vec | null = null
     try {
       ;[vector] = await embed([query])
-      queryCache.set(query, vector)
+      rememberQuery(query, vector)
       if (config.emitVectors) post({ type: 'queryEmbedded', query, vector })
     } catch (error) {
       modelError(error)

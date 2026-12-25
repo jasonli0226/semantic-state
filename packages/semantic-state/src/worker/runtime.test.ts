@@ -824,6 +824,60 @@ describe('worker runtime', () => {
       }
     })
   })
+  describe('query cache', () => {
+    const watchOnce = async (h: ReturnType<typeof harness>, query: string) => {
+      await h.send({ type: 'watch', query })
+      await h.send({ type: 'unwatch', query })
+    }
+    const embedsOf = (h: ReturnType<typeof harness>, query: string) => h.embedder.calls.filter((texts) => texts.includes(query)).length
+
+    it('keeps at most queryCacheSize query vectors, dropping the least recently used', async () => {
+      const h = harness({ queryCacheSize: 3 })
+      for (const q of ['fire 1', 'fire 2', 'fire 3', 'fire 4']) await watchOnce(h, q)
+      await watchOnce(h, 'fire 4')
+      expect(embedsOf(h, 'fire 4')).toBe(1)
+      await watchOnce(h, 'fire 1')
+      expect(embedsOf(h, 'fire 1')).toBe(2)
+    })
+
+    it('keeps only the last query with a size of 1', async () => {
+      const h = harness({ queryCacheSize: 1 })
+      for (const q of ['q1', 'q2', 'q2', 'q1']) await watchOnce(h, q)
+      expect(embedsOf(h, 'q2')).toBe(1)
+      expect(embedsOf(h, 'q1')).toBe(2)
+    })
+
+    it('a cache hit refreshes recency', async () => {
+      const h = harness({ queryCacheSize: 3 })
+      for (const q of ['q1', 'q2', 'q3', 'q1', 'q4']) await watchOnce(h, q)
+      await watchOnce(h, 'q1')
+      expect(embedsOf(h, 'q1')).toBe(1)
+      await watchOnce(h, 'q2')
+      expect(embedsOf(h, 'q2')).toBe(2)
+    })
+
+    it('falls back to 200 for a size below 1 or not a number', async () => {
+      for (const queryCacheSize of [0, -1, Number.NaN]) {
+        const h = harness({ queryCacheSize })
+        for (const q of ['q1', 'q2', 'q3', 'q4', 'q5', 'q1']) await watchOnce(h, q)
+        expect(embedsOf(h, 'q1')).toBe(1)
+      }
+    })
+
+    it('watch, unwatch, watch in one tick while the query embeds, embeds once and ranks', async () => {
+      const embedder = gatedEmbedder()
+      const h = harness({ embedder, precomputed: async () => [['a', keywordVector('fire lizard')] as const] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      h.dispatch({ type: 'watch', query: 'fire' })
+      h.dispatch({ type: 'unwatch', query: 'fire' })
+      h.dispatch({ type: 'watch', query: 'fire' })
+      embedder.open()
+      await h.runtime.idle()
+      expect(embedder.calls.filter((texts) => texts.includes('fire'))).toHaveLength(1)
+      expect(resultsFor(h, 'fire').at(-1)!.result.ranked.map((r) => r.id)).toEqual(['a'])
+    })
+  })
+
   describe('vector cache', () => {
     it('skips embedding when every item is cached', async () => {
       const h = harness({ vectorCache: memoryCache(cached(docs)).cache })

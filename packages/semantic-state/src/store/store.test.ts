@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FromWorker, QueryResult, ToWorker } from '../worker/protocol.ts'
-import { MAX_QUERY_LENGTH, type WorkerLike, createSemanticStore, normalizeQuery } from './store.ts'
+import { MAX_QUERY_LENGTH, type WorkerLike, createSemanticStore, normalizeQuery, similarKey } from './store.ts'
 
 type Doc = { id: string }
 
@@ -69,6 +69,58 @@ describe('semantic store', () => {
     const { worker, sent } = fakeWorker()
     createSemanticStore(worker).retryEmbedding()
     expect(sent).toEqual([{ type: 'retryEmbedding' }])
+  })
+
+  describe('bounds', () => {
+    const watchedOnce = (store: ReturnType<typeof createSemanticStore<Doc>>, emit: (m: FromWorker<Doc>) => void, query: string) => {
+      const stop = store.watch(query)
+      emit({ type: 'results', query, result })
+      stop()
+    }
+
+    it('keeps the results of at most 20 unwatched queries, dropping the least recently unwatched', () => {
+      const { worker, emit } = fakeWorker()
+      const store = createSemanticStore(worker)
+      for (let i = 0; i < 500; i++) watchedOnce(store, emit, `q${i}`)
+      expect(Object.keys(store.getSnapshot().results)).toEqual(Array.from({ length: 20 }, (_, i) => `q${480 + i}`))
+    })
+
+    it('never drops a watched query', () => {
+      const { worker, emit } = fakeWorker()
+      const store = createSemanticStore(worker)
+      store.watch('kept')
+      emit({ type: 'results', query: 'kept', result })
+      for (let i = 0; i < 30; i++) watchedOnce(store, emit, `q${i}`)
+      expect(store.getSnapshot().results.kept).toBeDefined()
+    })
+
+    it('bounds results that arrive after their query was unwatched', () => {
+      const { worker, emit } = fakeWorker()
+      const store = createSemanticStore(worker)
+      for (let i = 0; i < 30; i++) store.watch(`q${i}`)()
+      for (let i = 0; i < 30; i++) emit({ type: 'results', query: `q${i}`, result })
+      expect(Object.keys(store.getSnapshot().results)).toHaveLength(20)
+    })
+
+    it("keeps a re-watched query's results until fresh ones arrive", () => {
+      const { worker, emit } = fakeWorker()
+      const store = createSemanticStore(worker)
+      watchedOnce(store, emit, 'again')
+      store.watch('again')
+      expect(store.getSnapshot().results.again).toBeDefined()
+      for (let i = 0; i < 25; i++) watchedOnce(store, emit, `q${i}`)
+      expect(store.getSnapshot().results.again).toBeDefined()
+    })
+
+    it('keeps the 50 most recent similar results', () => {
+      const { worker, emit } = fakeWorker()
+      const store = createSemanticStore(worker)
+      for (let id = 0; id < 60; id++) emit({ type: 'similar', id, k: 3, results: [] })
+      const { similar } = store.getSnapshot()
+      expect(Object.keys(similar)).toHaveLength(50)
+      expect(similar[similarKey(10, 3)]).toBeDefined()
+      expect(similar[similarKey(9, 3)]).toBeUndefined()
+    })
   })
 
   it('reference-counts watched queries', () => {

@@ -149,6 +149,25 @@ describe('useSimilar', () => {
     expect(sent.filter((m) => m.type === 'similar')).toHaveLength(2)
   })
 
+  it('useSimilar requests again when its result was dropped from the snapshot', () => {
+    const { sent, emit, wrapper } = setup()
+    emit({ type: 'ready', weights: { text: 1 } })
+    renderHook(() => useSimilar<Doc>('a', 3), { wrapper })
+    emit({ type: 'similar', id: 'a', k: 3, results: [] })
+    for (let id = 0; id < 50; id++) emit({ type: 'similar', id, k: 3, results: [] })
+    const requests = sent.filter((m) => m.type === 'similar' && m.id === 'a')
+    expect(requests).toHaveLength(2)
+  })
+
+  it('useSimilar requests a new id once', () => {
+    const { sent, emit, wrapper } = setup()
+    emit({ type: 'ready', weights: { text: 1 } })
+    const { rerender } = renderHook(({ id }) => useSimilar<Doc>(id, 3), { wrapper, initialProps: { id: 'a' } })
+    emit({ type: 'similar', id: 'a', k: 3, results: [] })
+    rerender({ id: 'b' })
+    expect(sent.filter((m) => m.type === 'similar' && m.id === 'b')).toHaveLength(1)
+  })
+
   it('returns null for no id', () => {
     const { wrapper } = setup()
     expect(renderHook(() => useSimilar<Doc>(null), { wrapper }).result.current).toBeNull()

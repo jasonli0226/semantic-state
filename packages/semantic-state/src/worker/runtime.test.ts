@@ -123,10 +123,16 @@ const progressOf = (h: ReturnType<typeof harness>) =>
   h.out.filter((m): m is Extract<FromWorker<Doc>, { type: 'embedProgress' }> => m.type === 'embedProgress').map(({ done, total }) => [done, total])
 
 /** An in-memory VectorCache that records its calls. */
-function memoryCache(initial: readonly (readonly [Id, string, Vec])[] = [], opts: { failGet?: boolean; failSet?: boolean } = {}) {
+function memoryCache(
+  initial: readonly (readonly [Id, string, Vec])[] = [],
+  opts: { failGet?: boolean; failSet?: boolean; failDelete?: boolean; setGate?: Promise<void> } = {},
+) {
   let entries = new Map(initial.map(([id, text, vector]) => [id, { text, vector }] as const))
   const gets: Id[][] = []
   const sets: (readonly [Id, string, Vec])[][] = []
+  const deletes: Id[][] = []
+  /** Completed operations in order, to check a delete never lands before an earlier write. */
+  const log: string[] = []
   const cache: VectorCache = {
     async get(requested) {
       gets.push(requested.map(([id]) => id))
@@ -140,14 +146,22 @@ function memoryCache(initial: readonly (readonly [Id, string, Vec])[] = [], opts
     },
     async set(written) {
       sets.push([...written])
+      await opts.setGate
       if (opts.failSet) throw new Error('quota')
       entries = new Map([...entries, ...written.map(([id, text, vector]) => [id, { text, vector }] as const)])
+      log.push('set')
+    },
+    async delete(ids) {
+      deletes.push([...ids])
+      if (opts.failDelete) throw new Error('disk')
+      entries = new Map([...entries].filter(([id]) => !ids.includes(id)))
+      log.push('delete')
     },
     async clear() {
       entries = new Map()
     },
   }
-  return { cache, gets, sets }
+  return { cache, gets, sets, deletes, log }
 }
 
 const cached = (ds: readonly Doc[]) => ds.map((d) => [d.id, d.text, keywordVector(d.text)] as const)
@@ -875,6 +889,154 @@ describe('worker runtime', () => {
       await h.runtime.idle()
       expect(embedder.calls.filter((texts) => texts.includes('fire'))).toHaveLength(1)
       expect(resultsFor(h, 'fire').at(-1)!.result.ranked.map((r) => r.id)).toEqual(['a'])
+    })
+  })
+
+  describe('freeing removed items', () => {
+    const lastCall = (h: ReturnType<typeof harness>) => h.embedder.calls.at(-1)
+
+    it('remove frees the vector of an id that is not an interest', async () => {
+      const h = harness()
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(lastCall(h)).toEqual(['fire lizard'])
+    })
+
+    it('a removed item that is still an interest keeps steering and keeps its vector', async () => {
+      const h = harness()
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'watch', query: '' })
+      await h.send({ type: 'interact', id: 'a', kind: 'open' })
+      await h.send({ type: 'remove', ids: ['a'] })
+      const top = resultsFor(h, '').at(-1)!.result.ranked[0]
+      expect(top.id).toBe('b')
+      expect(top.reason.becauseOf).toBe('a')
+      const calls = h.embedder.calls.length
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(h.embedder.calls).toHaveLength(calls)
+    })
+
+    it("releases a removed interest's vector once it is forgotten", async () => {
+      const h = harness()
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'interact', id: 'a', kind: 'open' })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'forget', id: 'a' })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(lastCall(h)).toEqual(['fire lizard'])
+    })
+
+    it("releases a removed interest's vector once it decays out", async () => {
+      const h = harness({ interests: { mode: 'multi', max: 1 } })
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'interact', id: 'a', kind: 'open' })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'interact', id: 'c', kind: 'open' })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(lastCall(h)).toEqual(['fire lizard'])
+    })
+
+    it('drops interactions with ids that are neither items nor interests', async () => {
+      const h = harness({ interests: { mode: 'multi', max: 1, excludeInteracted: true } })
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'watch', query: 'fire' })
+      await h.send({ type: 'interact', id: 'a', kind: 'open' })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'interact', id: 'c', kind: 'open' })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(resultsFor(h, 'fire').at(-1)!.result.ranked.map((r) => r.id)).toContain('a')
+    })
+
+    it('centroid mode: removing an interacted item frees its vector and keeps the centroid', async () => {
+      const h = harness({ interests: { mode: 'centroid' } })
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'watch', query: '' })
+      await h.send({ type: 'interact', id: 'a', kind: 'open' })
+      const order = () => resultsFor(h, '').at(-1)!.result.ranked.map((r) => r.id).filter((id) => id !== 'a')
+      const before = order()
+      await h.send({ type: 'remove', ids: ['a'] })
+      expect(order()).toEqual(before)
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(lastCall(h)).toEqual(['fire lizard'])
+    })
+
+    it('precomputed vectors survive clicks and clears before their items arrive', async () => {
+      const precomputed = async () => docs.slice(0, 2).map((d) => [d.id, keywordVector(d.text)] as const)
+      const h = harness({ precomputed })
+      await h.send({ type: 'clearInterests' })
+      await h.send({ type: 'interact', id: 'z', kind: 'open' })
+      await h.send({ type: 'upsert', items: docs.slice(0, 2) })
+      expect(h.embedder.calls).toEqual([])
+      await h.send({ type: 'watch', query: 'fire' })
+      const ranked = resultsFor(h, 'fire').at(-1)!.result.ranked
+      expect(ranked.map((r) => r.id).sort()).toEqual(['a', 'b'])
+      expect(ranked.every((r) => r.score > 0)).toBe(true)
+    })
+
+    it('a removed and re-added precomputed item embeds nothing', async () => {
+      const h = harness({ precomputed: async () => [['a', keywordVector('fire lizard')] as const] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(h.embedder.calls).toEqual([])
+    })
+
+    it('reset keeps vectors of re-added items and frees the rest', async () => {
+      const h = harness()
+      await h.send({ type: 'upsert', items: docs })
+      const calls = h.embedder.calls.length
+      await h.send({ type: 'reset', items: docs.slice(0, 2) })
+      expect(h.embedder.calls).toHaveLength(calls)
+      await h.send({ type: 'upsert', items: [docs[2]] })
+      expect(lastCall(h)).toEqual(['water turtle'])
+    })
+
+    it('remove deletes the ids from the vector cache', async () => {
+      const { cache, deletes } = memoryCache()
+      const h = harness({ vectorCache: cache })
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'remove', ids: ['a'] })
+      expect(deletes).toEqual([['a']])
+    })
+
+    it('reset deletes the ids it leaves out from the vector cache', async () => {
+      const { cache, deletes } = memoryCache()
+      const h = harness({ vectorCache: cache })
+      await h.send({ type: 'upsert', items: docs })
+      await h.send({ type: 'reset', items: docs.slice(0, 2) })
+      expect(deletes).toEqual([['c', 'd']])
+    })
+
+    it('a cache write in flight settles before the delete, so no row comes back', async () => {
+      let open = () => {}
+      const setGate = new Promise<void>((resolve) => (open = resolve))
+      const { cache, log } = memoryCache([], { setGate })
+      const h = harness({ vectorCache: cache })
+      h.dispatch({ type: 'upsert', items: [docs[0]] })
+      await vi.waitFor(() => expect(h.embedder.calls).toHaveLength(1))
+      await vi.waitFor(() => expect(h.last('embedProgress')).toEqual({ type: 'embedProgress', done: 1, total: 1 }))
+      h.dispatch({ type: 'remove', ids: ['a'] })
+      await Promise.resolve()
+      open()
+      await h.runtime.idle()
+      expect(log).toEqual(['set', 'delete'])
+      expect(await cache.get([['a', 'fire lizard']])).toEqual(new Map())
+    })
+
+    it('a failing cache delete warns and remove still applies', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const { cache } = memoryCache([], { failDelete: true })
+        const h = harness({ vectorCache: cache })
+        await h.send({ type: 'upsert', items: docs })
+        await h.send({ type: 'watch', query: 'fire' })
+        await h.send({ type: 'remove', ids: ['a'] })
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('[semantic-state]'))
+        expect(resultsFor(h, 'fire').at(-1)!.result.ranked.map((r) => r.id)).not.toContain('a')
+      } finally {
+        warn.mockRestore()
+      }
     })
   })
 

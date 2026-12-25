@@ -162,6 +162,32 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     })
   }
 
+  /**
+   * Frees what is held for ids that are no longer items. A current interest keeps its vector and text (it still
+   * steers ranking, and re-adding it costs nothing); precomputed vectors are a fixed set and always stay.
+   */
+  function prune() {
+    const interests = new Set(attention.interests.map((i) => i.id))
+    const wanted = (id: Id) => items.has(id) || interests.has(id)
+    vectors = new Map([...vectors].filter(([id]) => wanted(id) || precomputedIds.has(id)))
+    embeddedText = new Map([...embeddedText].filter(([id]) => wanted(id)))
+    attention = { ...attention, interacted: new Set([...attention.interacted].filter(wanted)) }
+  }
+
+  /** Outside the queue, after the cache writes already in flight: a write for a removed id must not land after its delete. */
+  function deleteFromCache(ids: readonly Id[]) {
+    const cache = config.vectorCache
+    if (!cache?.delete || ids.length === 0) return
+    const earlier = [...writes]
+    const write = Promise.allSettled(earlier)
+      .then(() => cache.delete!(ids))
+      .catch((error: unknown) => console.warn(`[semantic-state] vector cache delete failed: ${errorMessage(error)}`))
+    writes = new Set([...writes, write])
+    void write.then(() => {
+      writes = new Set([...writes].filter((w) => w !== write))
+    })
+  }
+
   /** Stores items and supplied vectors and queues stale items for the embed job. Returns true if it queued new ids. */
   function upsert(incoming: readonly T[], supplied: readonly (readonly [Id, Vec])[] = []): boolean {
     const given = new Map(supplied)
@@ -434,31 +460,41 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
       }
       case 'remove': {
         const gone = new Set(message.ids)
+        const removed = message.ids.filter((id) => items.has(id))
         items = new Map([...items].filter(([id]) => !gone.has(id)))
         pending = new Set([...pending].filter((id) => !gone.has(id)))
+        prune()
+        deleteFromCache(removed)
         clearStallIfEmpty()
         refreshFeatures()
         break
       }
       case 'reset': {
         const hits = await fromCache(message.items)
-        // Vectors stay cached, so re-adding the same items costs no embedding.
+        // Items left out are freed like removed ones; items re-added keep their vectors (pruned only after the upsert).
+        const kept = new Set(message.items.map(config.id))
+        const leftOut = [...items.keys()].filter((id) => !kept.has(id))
         items = new Map()
         attention = EMPTY_ATTENTION
-        const kept = new Set(message.items.map(config.id))
         pending = new Set([...pending].filter((id) => kept.has(id)))
         clearStallIfEmpty()
-        if (upsert(message.items, hits)) return
+        const queued = upsert(message.items, hits)
+        prune()
+        deleteFromCache(leftOut)
+        if (queued) return
         break
       }
       case 'interact':
         attention = recordInteraction(attention, message.id, message.kind, vectors.get(message.id), config.interests)
+        prune() // an interest that decayed out may have been the last hold on a removed item
         break
       case 'forget':
         attention = forgetInteraction(attention, message.id)
+        prune()
         break
       case 'clearInterests':
         attention = EMPTY_ATTENTION
+        prune()
         break
       case 'watch':
         if (watch(message.query)) return

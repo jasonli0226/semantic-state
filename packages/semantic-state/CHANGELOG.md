@@ -20,6 +20,8 @@ breaking changes are listed under **Changed** or **Removed**.
 - `store.retryEmbedding()` restarts embedding that a failure stopped, and `embedding.error`
   (`{ reason: 'embedder' | 'config', message }`) reports the failure until those items have vectors.
   ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
+- `queryCacheSize` (default 200) caps the query vectors the worker keeps for re-watched queries. `VectorCache` has
+  an optional `delete(ids)`, implemented by `indexedDbVectorCache`. ([#37](https://github.com/jasonli0226/semantic-state/issues/37))
 
 ### Changed
 
@@ -30,12 +32,18 @@ breaking changes are listed under **Changed** or **Removed**.
   partial ranking.
 - A `score` or `features` that throws during the embedding job no longer sets `status: 'error'`. The job stops
   with `embedding.error.reason === 'config'` and the items stay queued. ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
+- `remove` and `reset` free the vectors of the items they drop and delete their vector-cache rows, so re-adding such
+  an item embeds it again (`reset` used to keep them). A current interest and precomputed vectors are kept.
+  ([#37](https://github.com/jasonli0226/semantic-state/issues/37))
 
 ### Fixed
 
 - A failed item embed no longer drops the queue silently. The items stay queued, the failure stays on
   `embedding` even after a later query embeds, and `retryEmbedding()` or an `upsert` resumes the job. A successful
   embed after a failure reports `modelReady` again. ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
+- Memory no longer grows for the life of a tab: the snapshot keeps the results of the last 20 unwatched queries and
+  the last 50 similar-item results, the worker's query vectors are capped, and removed items are freed.
+  `useSimilar` requests again if its result was dropped. ([#37](https://github.com/jasonli0226/semantic-state/issues/37))
 
 - Clicks, similar-item requests and weight changes no longer wait for a search query's embedding. The worker
   embeds queries outside its message queue, so a slow or hung model download holds up only that query's results;

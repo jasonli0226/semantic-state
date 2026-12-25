@@ -18,12 +18,21 @@ export interface ModelState {
   readonly error: string | null
 }
 
+export type EmbeddingErrorReason = 'embedder' | 'config'
+
+export interface EmbeddingState {
+  readonly done: number
+  readonly total: number
+  /** Set while embedding is stopped by a failure; items stay queued. `config`: `score` or `features` threw. */
+  readonly error?: { readonly reason: EmbeddingErrorReason; readonly message: string }
+}
+
 export interface SemanticSnapshot<T> {
   readonly status: 'starting' | 'ready' | 'error'
   readonly error: string | null
   readonly model: ModelState
-  /** Items being embedded in the background; null when none are. */
-  readonly embedding: { readonly done: number; readonly total: number } | null
+  /** Items being embedded in the background, or stopped by a failure (`error`); null when none are queued. */
+  readonly embedding: EmbeddingState | null
   readonly results: Readonly<Record<string, QueryResult<T>>>
   /** Keyed `${id}:${k}`. */
   readonly similar: Readonly<Record<string, readonly ResultRow<T>[]>>
@@ -55,6 +64,8 @@ export interface SemanticStore<T> {
   watch(query: string): () => void
   setWeights(weights: Weights): void
   requestSimilar(id: Id, k: number): void
+  /** Restart embedding items whose last batch failed (see `embedding.error`). No-op when nothing is stalled. */
+  retryEmbedding(): void
   onEmbedded(listener: (vectors: readonly (readonly [Id, Vec])[]) => void): () => void
   onQueryEmbedded(listener: (query: string, vector: Vec) => void): () => void
   dispose(): void
@@ -87,6 +98,8 @@ function reduce<T>(s: SemanticSnapshot<T>, m: FromWorker<T>): SemanticSnapshot<T
       return { ...s, model: { status: 'error', progress: 0, error: m.message } }
     case 'embedProgress':
       return { ...s, embedding: m.done >= m.total ? null : { done: m.done, total: m.total } }
+    case 'embedFailed':
+      return { ...s, embedding: { done: m.done, total: m.total, error: { reason: m.reason, message: m.message } } }
     case 'results':
       return { ...s, results: { ...s.results, [m.query]: m.result } }
     case 'similar':
@@ -149,6 +162,7 @@ export function createSemanticStore<T>(worker: WorkerLike<T>): SemanticStore<T> 
       post({ type: 'weights', weights })
     },
     requestSimilar: (id, k) => post({ type: 'similar', id, k }),
+    retryEmbedding: () => post({ type: 'retryEmbedding' }),
     onEmbedded: embedded.add,
     onQueryEmbedded: queries.add,
     dispose() {

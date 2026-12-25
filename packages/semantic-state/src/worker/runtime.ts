@@ -402,6 +402,8 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
         post({ type: 'similar', id: message.id, k: message.k, results: withItems(results) })
         return
       }
+      case 'retryEmbedding':
+        return
     }
     rankAll()
   }

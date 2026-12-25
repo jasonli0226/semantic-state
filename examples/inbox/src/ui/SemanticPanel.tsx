@@ -1,5 +1,5 @@
 import type { ModelState } from 'semantic-state'
-import { useSemantic } from 'semantic-state/react'
+import { useSemantic, useSemanticStore } from 'semantic-state/react'
 import { useMemo } from 'react'
 import type { Item } from '../core/types.ts'
 import { ATTENTION_QUERY, VISIBLE_ROWS } from '../semantic/config.ts'
@@ -23,6 +23,7 @@ function ModelBanner({ model }: { model: ModelState }) {
 export function SemanticPanel() {
   const { policy } = useSettings()
   const semantic = useSemantic<Item>(ATTENTION_QUERY, { commit: policy })
+  const store = useSemanticStore<Item>()
   const ids = useMemo(() => semantic.beliefs.slice(0, VISIBLE_ROWS).map((b) => b.value.id), [semantic.beliefs])
   const beliefs = useMemo(
     () => new Map(semantic.beliefs.map((b) => [b.value.id, { confidence: b.confidence, source: b.reason.kind === 'interest' ? 'semantic' : b.reason.kind }])),
@@ -57,7 +58,7 @@ export function SemanticPanel() {
       banner={
         <>
           <ModelBanner model={semantic.model} />
-          <EmbeddingBanner embedding={semantic.embedding} />
+          <EmbeddingBanner embedding={semantic.embedding} onRetry={store.retryEmbedding} />
           <PendingBanner pending={semantic.pending} manual={policy === 'manual'} onCommit={semantic.commit} />
         </>
       }

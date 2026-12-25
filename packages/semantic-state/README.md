@@ -91,7 +91,7 @@ Spread `panelProps` on the list: pointer and keyboard activity inside it holds t
 | **Grouping** | `group: { key: (item) => familyId }` or `group: { duplicates: { threshold } }` folds results; `Belief.groupExtras` says how many were folded. |
 | **Precomputed vectors** | `precomputed: () => fetchVectorFile(vectorsUrl, metaUrl)` — build-time embeddings, so a large static catalogue needs no model until the user types a search. |
 | **Vector cache** | `vectorCache: indexedDbVectorCache({ model })` keeps item vectors in IndexedDB between visits: on a reload, items whose text is unchanged skip embedding (no progress, no model load for items). Pass the same `model` string the embedder uses. On a full hit with no query that needs embedding, the model never loads, so `model.status` stays `'idle'`: gate UI on `status` and results, not on the model. |
-| **Background embedding** | Items without vectors are embedded in batches of `embedBatchSize` (default 32) between other messages: clicks and searches stay responsive, results rank the items embedded so far, and `useSemantic().embedding` reports `{ done, total }`. While the list first fills, the commit policy still applies (without hysteresis), and the first complete ranking is committed once whatever the policy, so the first load never stays on a partial ranking. |
+| **Background embedding** | Items without vectors are embedded in batches of `embedBatchSize` (default 32) between other messages: clicks and searches stay responsive, results rank the items embedded so far, and `useSemantic().embedding` reports `{ done, total }`. While the list first fills, the commit policy still applies (without hysteresis), and the first complete ranking is committed once whatever the policy, so the first load never stays on a partial ranking. If a batch fails (say, the model download breaks offline), the items stay queued and `embedding.error` (`{ reason, message }`) is set until a job runs again: `store.retryEmbedding()` restarts it, for example on `window.addEventListener('online', () => store.retryEmbedding())`, and re-sending the same items with `upsert` also resumes it. `reason: 'config'` means your `score` or `features` threw during the job; it is logged to the console and only `retryEmbedding()` (after a fix) resumes it. This used to set `status: 'error'`; `status` now stays `'ready'`. |
 | **Commit policy** | `onIdle` (after the pointer rests ~2 s or leaves), `manual` (`pending` counts + `commit()`), `live`. Hysteresis stops tiny score changes from reordering. |
 
 ## API
@@ -106,10 +106,10 @@ Spread `panelProps` on the list: pointer and keyboard activity inside it holds t
 
 **Store:** `upsert(items, { vectors? })`, `remove(ids)`, `reset(items)`, `interact(id, kind?)`, `forget(id)`,
 `clearInterests()`, `watch(query)` (ref-counted; hooks do this for you), `setWeights(weights)`, `requestSimilar(id, k)`,
-`onEmbedded` / `onQueryEmbedded`, `dispose()`, plus `subscribe` / `getSnapshot` / `getServerSnapshot` for `useSyncExternalStore`.
+`retryEmbedding()`, `onEmbedded` / `onQueryEmbedded`, `dispose()`, plus `subscribe` / `getSnapshot` / `getServerSnapshot` for `useSyncExternalStore`.
 
 **`useSemantic(query, { commit, hysteresis, idleMs })`** returns `beliefs`, `interests`, `pending`, `commit`, `pin`,
-`panelProps`, `status`, `model` (download progress), `embedding` (`{ done, total }` while items embed, else `null`), `rankMs`, `itemCount`, `networkRequests`, `query`, `resultQuery`.
+`panelProps`, `status`, `model` (download progress), `embedding` (`{ done, total, error? }` while items are queued, else `null`), `rankMs`, `itemCount`, `networkRequests`, `query`, `resultQuery`.
 While a new query is being ranked, the previous results stay on screen (`resultQuery` tells you which).
 
 ## Server rendering (Next.js, `renderToString`)

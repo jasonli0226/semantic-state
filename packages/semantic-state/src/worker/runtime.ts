@@ -227,17 +227,14 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     }
   }
 
-  /** A job step that throws (e.g. an app-supplied `score` or `features`) ends the job, so later upserts start a new one. */
+  /** A job step that throws (an app-supplied `score` or `features`) stalls the job: the ids stay queued for a retry. */
   function enqueueJobStep(step: () => void) {
     enqueue(() => {
       try {
         step()
       } catch (error) {
-        post({ type: 'embedProgress', done: progress.total, total: progress.total })
-        pending = new Set()
-        progress = { done: 0, total: 0 }
-        job = null
-        throw error // enqueue posts it as an `error` message
+        console.error('[semantic-state] embedding stopped: score or features threw', error)
+        stallJob('config', error)
       }
     })
   }
@@ -304,6 +301,14 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     } catch (rankError) {
       console.error('[semantic-state] ranking failed after embedding stopped; keeping the last results', rankError)
     }
+  }
+
+  /** After a remove or reset: a stall with nothing left queued is over. */
+  function clearStallIfEmpty() {
+    if (stall === null || pending.size > 0) return
+    stall = null
+    post({ type: 'embedProgress', done: progress.total, total: progress.total })
+    progress = { done: 0, total: 0 }
   }
 
   function retryEmbedding() {
@@ -402,6 +407,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
         const gone = new Set(message.ids)
         items = new Map([...items].filter(([id]) => !gone.has(id)))
         pending = new Set([...pending].filter((id) => !gone.has(id)))
+        clearStallIfEmpty()
         refreshFeatures()
         break
       }
@@ -412,6 +418,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
         attention = EMPTY_ATTENTION
         const kept = new Set(message.items.map(config.id))
         pending = new Set([...pending].filter((id) => kept.has(id)))
+        clearStallIfEmpty()
         if (upsert(message.items, hits)) return
         break
       }

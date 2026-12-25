@@ -672,23 +672,84 @@ describe('worker runtime', () => {
       }
     })
 
-    it('ends the job when an apply step throws, so a later upsert still gets embedded', async () => {
-      let broken = true
-      const h = harness({
-        embedBatchSize: 2,
-        score: (input) => {
-          if (broken && input.hasVector) throw new Error('bad scorer')
+    describe('when score or features throws during a job', () => {
+      const brokenScorer = () => {
+        const state = { broken: true }
+        const score: SemanticWorkerConfig<Doc>['score'] = (input) => {
+          if (state.broken && input.hasVector) throw new Error('bad scorer')
           return defaultScorer(input)
-        },
+        }
+        return { state, score }
+      }
+
+      it('stalls with reason config, and only an explicit retry resumes it', async () => {
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+        try {
+          const { state, score } = brokenScorer()
+          const h = harness({ embedBatchSize: 2, score })
+          await h.send({ type: 'watch', query: '' })
+          await h.send({ type: 'upsert', items: sixDocs }) // idle() must resolve, not spin
+          expect(h.last('error')).toBeUndefined()
+          expect(h.last('embedFailed')).toMatchObject({ reason: 'config', message: 'bad scorer' })
+          expect(consoleError).toHaveBeenCalled()
+          const callsBefore = h.embedder.calls.length
+          await h.send({ type: 'upsert', items: sixDocs }) // identical: does not resume a config stall
+          expect(h.embedder.calls).toHaveLength(callsBefore)
+          state.broken = false
+          await h.send({ type: 'retryEmbedding' })
+          expect(progressOf(h).at(-1)).toEqual([6, 6])
+        } finally {
+          consoleError.mockRestore()
+        }
       })
-      await h.send({ type: 'watch', query: '' })
-      await h.send({ type: 'upsert', items: sixDocs }) // idle() must resolve, not spin
-      expect(h.last('error')!.message).toBe('bad scorer')
-      expect(progressOf(h).at(-1)).toEqual([6, 6]) // the broken job's progress ends, so `embedding` clears
-      broken = false
-      await h.send({ type: 'upsert', items: [{ id: 'n1', text: 'fire new' }] })
-      expect(h.embedder.calls.at(-1)).toContain('fire new')
-      expect(progressOf(h).at(-1)).toEqual([1, 1])
+
+      it('starts a job for new ids upserted during the stall', async () => {
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+        try {
+          const { state, score } = brokenScorer()
+          const h = harness({ embedBatchSize: 2, score })
+          await h.send({ type: 'watch', query: '' })
+          await h.send({ type: 'upsert', items: sixDocs })
+          state.broken = false
+          await h.send({ type: 'upsert', items: [{ id: 'n1', text: 'fire new' }] })
+          expect(h.embedder.calls.flat()).toContain('fire new')
+          const [done, total] = progressOf(h).at(-1)!
+          expect(done).toBe(total)
+        } finally {
+          consoleError.mockRestore()
+        }
+      })
+    })
+
+    describe('removing items during a stall', () => {
+      const stalled = async () => {
+        const h = harness({ embedder: failingOn(1), embedBatchSize: 2 })
+        await h.send({ type: 'upsert', items: sixDocs })
+        expect(h.last('embedFailed')).toBeDefined()
+        return h
+      }
+      const progressAfterFailure = (h: ReturnType<typeof harness>) =>
+        h.out.slice(h.out.findLastIndex((m) => m.type === 'embedFailed')).flatMap((m) => (m.type === 'embedProgress' ? [[m.done, m.total]] : []))
+
+      it('clears the stall when every pending item is removed', async () => {
+        const h = await stalled()
+        await h.send({ type: 'remove', ids: sixDocs.map((d) => d.id) })
+        const [done, total] = progressAfterFailure(h).at(-1)!
+        expect(done).toBe(total)
+      })
+
+      it('clears the stall when a reset leaves out every pending item', async () => {
+        const h = await stalled()
+        await h.send({ type: 'reset', items: [] })
+        const [done, total] = progressAfterFailure(h).at(-1)!
+        expect(done).toBe(total)
+      })
+
+      it('keeps the stall when only some pending items are removed', async () => {
+        const h = await stalled()
+        await h.send({ type: 'remove', ids: ['f1'] })
+        expect(progressAfterFailure(h)).toEqual([])
+      })
     })
 
     it('treats an embedBatchSize below 1 or not a number as usable', async () => {

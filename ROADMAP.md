@@ -7,7 +7,6 @@ links to an issue where the details and progress live. Suggestions welcome — o
 
 | Item | Issue |
 |---|---|
-| Bound memory growth in long-lived sessions: query results, query vectors, removed items, cache rows | [#37](https://github.com/jasonli0226/semantic-state/issues/37) |
 | Announce reorders to screen readers; keep focus stable when the list reorders | [#8](https://github.com/jasonli0226/semantic-state/issues/8) |
 | Hold belief values (confidence, reason), not just order, under the commit policy | [#23](https://github.com/jasonli0226/semantic-state/issues/23) |
 | Memory graph: deferred polish from the #22 reviews | [#27](https://github.com/jasonli0226/semantic-state/issues/27) |
@@ -40,6 +39,7 @@ links to an issue where the details and progress live. Suggestions welcome — o
 | CHANGELOG and release checklist | [#7](https://github.com/jasonli0226/semantic-state/issues/7) |
 | Persist item vectors in IndexedDB | [#10](https://github.com/jasonli0226/semantic-state/issues/10) |
 | Recover from failed item embedding: keep items queued, report the failure, `retryEmbedding()` | [#38](https://github.com/jasonli0226/semantic-state/issues/38) |
+| Bound memory growth in long-lived sessions: query results, query vectors, removed items, cache rows | [#37](https://github.com/jasonli0226/semantic-state/issues/37) |
 
 ## Not planned
 

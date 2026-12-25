@@ -116,6 +116,15 @@ export function indexedDbVectorCache({ model, name = DEFAULT_NAME }: IndexedDbVe
       entries.forEach(([id, , vector], i) => store.put({ model, id, hash: hashes[i], vector } satisfies Row))
       await committed(tx)
     },
+    async delete(ids) {
+      if (ids.length === 0) return
+      const db = await database()
+      if (db === null) return
+      const tx = db.transaction(STORE, 'readwrite')
+      const store = tx.objectStore(STORE)
+      ids.forEach((id) => store.delete([model, id]))
+      await committed(tx)
+    },
     async clear() {
       const db = await database()
       if (db === null) return

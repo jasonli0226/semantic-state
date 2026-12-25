@@ -105,7 +105,7 @@ Spread `panelProps` on the list: pointer and keyboard activity inside it holds t
 | `semantic-state/core` | Pure functions: `scoreAll`, `rankForDisplay`, `similarTo`, `defaultScorer`, attention, interests, dedupe, commit planner — for evals and custom scorers |
 
 **Store:** `upsert(items, { vectors? })`, `remove(ids)`, `reset(items)` (items left out are freed like removed ones), `interact(id, kind?)`, `forget(id)`,
-`clearInterests()`, `watch(query)` (ref-counted; hooks do this for you), `setWeights(weights)`, `requestSimilar(id, k)`,
+`clearInterests()`, `watch(query)` (ref-counted; hooks do this for you), `setWeights(weights)`, `requestSimilar(id, k)`, `holdSimilar(id, k)` (ref-counted; `useSimilar` does this),
 `retryEmbedding()`, `onEmbedded` / `onQueryEmbedded`, `dispose()`, plus `subscribe` / `getSnapshot` / `getServerSnapshot` for `useSyncExternalStore`.
 
 **`useSemantic(query, { commit, hysteresis, idleMs })`** returns `beliefs`, `interests`, `pending`, `commit`, `pin`,
@@ -161,11 +161,11 @@ More in [docs/use-cases.md](../../docs/use-cases.md).
 
 - The index is in memory (vectors can be cached in IndexedDB, see above); a linear scan is fine to ~10k items.
 - Memory stays bounded in long-lived tabs. The snapshot keeps the results of the 20 most recently unwatched queries
-  and the 50 most recent similar-item results. The worker keeps `queryCacheSize` query vectors (default 200, least
+  and, beyond the similar-item results a mounted `useSimilar` holds, the 50 most recent ones. The worker keeps `queryCacheSize` query vectors (default 200, least
   recently used dropped first). `remove` and `reset` free an item's vector, text and interactions, except the vector
   of an item that is still a current interest (it keeps steering ranking until it decays out or is forgotten) and
-  precomputed vectors. Re-adding a freed item embeds it again (or reads it from the vector cache, unless `remove`
-  deleted its row).
+  precomputed vectors. Re-adding a freed item embeds it again. The vector cache row is deleted even when the vector
+  is kept in memory, so the next visit embeds such an item again.
 - With `interests: { mode: 'centroid' }`, a click on an item that has no vector yet (still embedding) does not move the centroid; wait for `embedding === null` if clicks come early.
 - Confidence is uncalibrated — treat it as a display hint.
 - Small embedding models are weak at near-duplicate detection and negation; tune thresholds per dataset.

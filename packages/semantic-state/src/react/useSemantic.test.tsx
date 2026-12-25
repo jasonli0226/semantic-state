@@ -149,14 +149,16 @@ describe('useSimilar', () => {
     expect(sent.filter((m) => m.type === 'similar')).toHaveLength(2)
   })
 
-  it('useSimilar requests again when its result was dropped from the snapshot', () => {
-    const { sent, emit, wrapper } = setup()
+  it('useSimilar keeps its result while mounted, however many other results arrive', () => {
+    const { store, emit, wrapper } = setup()
     emit({ type: 'ready', weights: { text: 1 } })
-    renderHook(() => useSimilar<Doc>('a', 3), { wrapper })
+    const { result: hook, unmount } = renderHook(() => useSimilar<Doc>('a', 3), { wrapper })
     emit({ type: 'similar', id: 'a', k: 3, results: [] })
-    for (let id = 0; id < 50; id++) emit({ type: 'similar', id, k: 3, results: [] })
-    const requests = sent.filter((m) => m.type === 'similar' && m.id === 'a')
-    expect(requests).toHaveLength(2)
+    for (let id = 0; id < 60; id++) emit({ type: 'similar', id, k: 3, results: [] })
+    expect(hook.current).toEqual([])
+    unmount()
+    emit({ type: 'similar', id: 'z', k: 3, results: [] })
+    expect(store.getSnapshot().similar['a:3']).toBeUndefined()
   })
 
   it('useSimilar requests a new id once', () => {
@@ -166,6 +168,19 @@ describe('useSimilar', () => {
     emit({ type: 'similar', id: 'a', k: 3, results: [] })
     rerender({ id: 'b' })
     expect(sent.filter((m) => m.type === 'similar' && m.id === 'b')).toHaveLength(1)
+  })
+
+  it('more mounted useSimilar hooks than the store keeps all get results without re-requesting in a loop', () => {
+    const { sent, emit, wrapper } = setup()
+    emit({ type: 'ready', weights: { text: 1 } })
+    const ids = Array.from({ length: 60 }, (_, i) => `id${i}`)
+    const { result: hook } = renderHook(() => ids.map((id) => useSimilar<Doc>(id, 3)), { wrapper })
+    for (let answered = 0, round = 0; answered < sent.length && round < 400; round++) {
+      const m = sent[answered++]
+      if (m.type === 'similar') emit({ type: 'similar', id: m.id, k: m.k, results: [] })
+    }
+    expect(sent.filter((m) => m.type === 'similar')).toHaveLength(60)
+    expect(hook.current.every((r) => r !== null)).toBe(true)
   })
 
   it('returns null for no id', () => {

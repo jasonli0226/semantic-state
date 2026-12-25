@@ -982,6 +982,15 @@ describe('worker runtime', () => {
       expect(h.embedder.calls).toEqual([])
     })
 
+    it('a precomputed item edited, removed and re-added with its old text embeds again instead of reusing the edited vector', async () => {
+      const h = harness({ precomputed: async () => [['a', keywordVector('fire lizard')] as const] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      await h.send({ type: 'upsert', items: [{ id: 'a', text: 'water turtle' }] })
+      await h.send({ type: 'remove', ids: ['a'] })
+      await h.send({ type: 'upsert', items: [docs[0]] })
+      expect(lastCall(h)).toEqual(['fire lizard'])
+    })
+
     it('reset keeps vectors of re-added items and frees the rest', async () => {
       const h = harness()
       await h.send({ type: 'upsert', items: docs })

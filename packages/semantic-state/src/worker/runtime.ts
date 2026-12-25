@@ -170,7 +170,8 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     const interests = new Set(attention.interests.map((i) => i.id))
     const wanted = (id: Id) => items.has(id) || interests.has(id)
     vectors = new Map([...vectors].filter(([id]) => wanted(id) || precomputedIds.has(id)))
-    embeddedText = new Map([...embeddedText].filter(([id]) => wanted(id)))
+    // A precomputed id keeps its text too: without it, sourceOf would treat a re-embedded (edited) vector as precomputed.
+    embeddedText = new Map([...embeddedText].filter(([id]) => wanted(id) || precomputedIds.has(id)))
     attention = { ...attention, interacted: new Set([...attention.interacted].filter(wanted)) }
   }
 

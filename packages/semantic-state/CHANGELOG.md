@@ -42,8 +42,8 @@ breaking changes are listed under **Changed** or **Removed**.
   `embedding` even after a later query embeds, and `retryEmbedding()` or an `upsert` resumes the job. A successful
   embed after a failure reports `modelReady` again. ([#38](https://github.com/jasonli0226/semantic-state/issues/38))
 - Memory no longer grows for the life of a tab: the snapshot keeps the results of the last 20 unwatched queries and
-  the last 50 similar-item results, the worker's query vectors are capped, and removed items are freed.
-  `useSimilar` requests again if its result was dropped. ([#37](https://github.com/jasonli0226/semantic-state/issues/37))
+  the last 50 similar-item results that no mounted `useSimilar` holds (`store.holdSimilar`), the worker's query
+  vectors are capped, and removed items are freed. ([#37](https://github.com/jasonli0226/semantic-state/issues/37))
 
 - Clicks, similar-item requests and weight changes no longer wait for a search query's embedding. The worker
   embeds queries outside its message queue, so a slow or hung model download holds up only that query's results;

@@ -67,6 +67,8 @@ export interface SemanticStore<T> {
   watch(query: string): () => void
   setWeights(weights: Weights): void
   requestSimilar(id: Id, k: number): void
+  /** Keep the similar-item result for (id, k) in the snapshot while held; returns a function that releases it. Reference-counted. */
+  holdSimilar(id: Id, k: number): () => void
   /** Restart embedding items whose last batch failed (see `embedding.error`). No-op when nothing is stalled. */
   retryEmbedding(): void
   onEmbedded(listener: (vectors: readonly (readonly [Id, Vec])[]) => void): () => void
@@ -78,7 +80,7 @@ export const similarKey = (id: Id, k: number) => `${id}:${k}`
 
 /** Results kept for queries nobody watches any more (least recently unwatched dropped first). */
 const RETAINED_UNWATCHED_RESULTS = 20
-/** Similar-item results kept (least recently received dropped first). */
+/** Similar-item results kept for keys no hook holds (least recently received dropped first). */
 const MAX_SIMILAR_RESULTS = 50
 
 const INITIAL: SemanticSnapshot<never> = {
@@ -112,9 +114,8 @@ function reduce<T>(s: SemanticSnapshot<T>, m: FromWorker<T>): SemanticSnapshot<T
       return { ...s, results: { ...s.results, [m.query]: m.result } }
     case 'similar': {
       const key = similarKey(m.id, m.k)
-      // Re-inserted last, so the oldest keys come first and are the ones dropped.
-      const entries = [...Object.entries(s.similar).filter(([k]) => k !== key), [key, m.results] as const]
-      return { ...s, similar: Object.fromEntries(entries.slice(-MAX_SIMILAR_RESULTS)) }
+      // Re-inserted last, so the oldest keys come first: the store drops those (see trimSimilar).
+      return { ...s, similar: Object.fromEntries([...Object.entries(s.similar).filter(([k]) => k !== key), [key, m.results] as const]) }
     }
     case 'embedded':
       return m.cached ? s : { ...s, lastEmbedMs: m.embedMs }
@@ -132,6 +133,7 @@ export function createSemanticStore<T>(worker: WorkerLike<T>): SemanticStore<T> 
   const watchers = new Map<string, number>()
   /** Unwatched queries whose results are still in the snapshot, least recently unwatched first. */
   let unwatched: readonly string[] = []
+  const similarHolders = new Map<string, number>()
 
   const set = (next: SemanticSnapshot<T>) => {
     if (next === snapshot) return
@@ -146,12 +148,22 @@ export function createSemanticStore<T>(worker: WorkerLike<T>): SemanticStore<T> 
     unwatched = unwatched.slice(-RETAINED_UNWATCHED_RESULTS)
     set({ ...snapshot, results: Object.fromEntries(Object.entries(snapshot.results).filter(([q]) => !dropped.has(q))) })
   }
+  /** Drops the oldest similar results that no hook holds, beyond MAX_SIMILAR_RESULTS. */
+  const trimSimilar = () => {
+    const keys = Object.keys(snapshot.similar)
+    const excess = keys.length - MAX_SIMILAR_RESULTS
+    if (excess <= 0) return
+    const dropped = new Set(keys.filter((k) => !similarHolders.has(k)).slice(0, excess))
+    if (dropped.size === 0) return
+    set({ ...snapshot, similar: Object.fromEntries(Object.entries(snapshot.similar).filter(([k]) => !dropped.has(k))) })
+  }
   const onMessage = ({ data }: MessageEvent<FromWorker<T>>) => {
     if (data.type === 'embedded') embedded.emit(data.vectors)
     if (data.type === 'queryEmbedded') queries.emit(data.query, data.vector)
     set(reduce(snapshot, data))
     // A ranking that was in flight when its query was unwatched.
     if (data.type === 'results' && !watchers.has(data.query)) retain(data.query)
+    if (data.type === 'similar') trimSimilar()
   }
   worker.addEventListener('message', onMessage)
   const post = (message: ToWorker<T>) => worker.postMessage(message)
@@ -190,6 +202,19 @@ export function createSemanticStore<T>(worker: WorkerLike<T>): SemanticStore<T> 
       post({ type: 'weights', weights })
     },
     requestSimilar: (id, k) => post({ type: 'similar', id, k }),
+    holdSimilar(id, k) {
+      const key = similarKey(id, k)
+      similarHolders.set(key, (similarHolders.get(key) ?? 0) + 1)
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        const left = (similarHolders.get(key) ?? 1) - 1
+        if (left > 0) return void similarHolders.set(key, left)
+        similarHolders.delete(key)
+        trimSimilar()
+      }
+    },
     retryEmbedding: () => post({ type: 'retryEmbedding' }),
     onEmbedded: embedded.add,
     onQueryEmbedded: queries.add,

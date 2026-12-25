@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { Belief, CommitPolicy, Id } from '../core/types.ts'
 import { normalizeQuery, similarKey } from '../store/store.ts'
 import type { InterestRow, QueryResult, ResultRow } from '../worker/protocol.ts'
@@ -108,14 +108,8 @@ export function useSimilar<T>(id: Id | null, k = 6): readonly ResultRow<T>[] | n
   useEffect(() => {
     if (id !== null && status === 'ready') store.requestSimilar(id, k)
   }, [store, id, k, status, weights])
-  // The store drops old results to stay bounded: ask again if ours goes missing while mounted.
-  const key = id === null ? null : similarKey(id, k)
-  const present = key !== null && key in snapshot.similar
-  const lastPresent = useRef<string | null>(null)
-  useEffect(() => {
-    if (id !== null && !present && lastPresent.current === key) store.requestSimilar(id, k)
-    lastPresent.current = present ? key : null
-  }, [store, id, k, key, present])
+  // The store drops old results to stay bounded, but never one a mounted hook holds.
+  useEffect(() => (id === null ? undefined : store.holdSimilar(id, k)), [store, id, k])
   return id === null ? null : (snapshot.similar[similarKey(id, k)] ?? null)
 }
 

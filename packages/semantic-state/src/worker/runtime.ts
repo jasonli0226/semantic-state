@@ -81,6 +81,10 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   /** The batch in flight; null when no job is running. Only queued tasks start, continue or end a job. */
   let job: Promise<void> | null = null
   let progress = { done: 0, total: 0 }
+  /** Why the last job stopped with ids still in `pending`; null unless stalled (no job, ids queued). */
+  let stall: { readonly reason: 'embedder' | 'config'; readonly message: string } | null = null
+  /** A retry asked for while a job ran: if that job stalls, it restarts once instead. */
+  let retryOnFail = false
   let rankedThisJob = false
   let lastRankAt = Number.NEGATIVE_INFINITY
 
@@ -184,12 +188,20 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     refreshFeatures()
     // Stale ids that were already queued need no new batch; the caller ranks the updated items at once.
     // (No job running means nothing is queued, so new stale ids always land in `added`.)
-    if (added.length === 0) return false
-    if (job === null) startJob()
-    return true
+    if (added.length > 0) {
+      if (job === null) startJob()
+      return true
+    }
+    // Re-sent items that are already queued resume a job the embedder stopped (a config failure needs retryEmbedding).
+    if (stall?.reason === 'embedder' && pending.size > 0) {
+      startJob()
+      return true
+    }
+    return false
   }
 
   function startJob() {
+    stall = null
     rankedThisJob = false
     post({ type: 'embedProgress', ...progress })
     job = embedBatch(takeBatch())
@@ -265,13 +277,41 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     post({ type: 'embedProgress', done: progress.total, total: progress.total })
     progress = { done: 0, total: 0 }
     job = null
+    retryOnFail = false
     rankForJob()
   }
 
   function failJob(error: unknown) {
     post({ type: 'modelError', message: errorMessage(error) })
-    pending = new Set()
-    finishJob()
+    stallJob('embedder', error)
+  }
+
+  /**
+   * Stops the job but keeps `pending` and `progress`, so a retry or upsert picks up where it stopped. Never posts a
+   * completed `embedProgress`: the main thread keeps showing the queued items, now with the failure.
+   */
+  function stallJob(reason: 'embedder' | 'config', error: unknown) {
+    if (retryOnFail) {
+      retryOnFail = false
+      startJob()
+      return
+    }
+    job = null
+    stall = { reason, message: errorMessage(error) }
+    post({ type: 'embedFailed', ...progress, ...stall })
+    try {
+      rankForJob() // show what did get embedded
+    } catch (rankError) {
+      console.error('[semantic-state] ranking failed after embedding stopped; keeping the last results', rankError)
+    }
+  }
+
+  function retryEmbedding() {
+    if (job !== null) {
+      retryOnFail = true
+      return
+    }
+    if (stall !== null && pending.size > 0) startJob()
   }
 
   /** Returns true when the query still needs embedding; it is ranked once its vector arrives. */
@@ -403,6 +443,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
         return
       }
       case 'retryEmbedding':
+        retryEmbedding()
         return
     }
     rankAll()

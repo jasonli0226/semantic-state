@@ -58,6 +58,23 @@ function steppedEmbedder(): Embedder & { calls: string[][]; release: () => void 
   }
 }
 
+/** A keyword embedder that throws on the given call numbers (1-based). */
+function failingOn(...failing: number[]): Embedder & { calls: string[][] } {
+  const inner = fakeEmbedder()
+  let count = 0
+  return {
+    calls: inner.calls,
+    async embed(texts, onProgress) {
+      count++
+      if (failing.includes(count)) {
+        inner.calls.push([...texts])
+        throw new Error('offline')
+      }
+      return inner.embed(texts, onProgress)
+    },
+  }
+}
+
 function harness(config: Partial<SemanticWorkerConfig<Doc>> = {}) {
   const out: FromWorker<Doc>[] = []
   let listener: ((e: MessageEvent<ToWorker<Doc>>) => void) | null = null
@@ -485,7 +502,7 @@ describe('worker runtime', () => {
       expect(done).toBe(total)
     })
 
-    it('on a failed batch: reports it, ends progress, re-ranks, keeps earlier vectors, and retries on the next upsert', async () => {
+    it('on a failed batch: stalls with ids still queued, re-ranks, keeps earlier vectors, and resumes on an identical upsert', async () => {
       let calls = 0
       const inner = fakeEmbedder()
       const flaky: Embedder = {
@@ -500,14 +517,122 @@ describe('worker runtime', () => {
       const before = resultsFor(h, '').length
       await h.send({ type: 'upsert', items: sixDocs })
       expect(h.last('modelError')!.message).toBe('offline')
-      expect(progressOf(h).at(-1)).toEqual([6, 6])
+      expect(h.last('embedFailed')).toEqual({ type: 'embedFailed', done: 2, total: 6, reason: 'embedder', message: 'offline' })
+      expect(progressOf(h).some(([done, total]) => done >= total)).toBe(false) // never reported complete
       expect(resultsFor(h, '').length).toBeGreaterThan(before)
       const lastIndex = (type: FromWorker<Doc>['type']) => h.out.findLastIndex((m) => m.type === type)
-      expect(lastIndex('results')).toBeGreaterThan(lastIndex('modelError')) // the failure itself re-ranks
+      expect(lastIndex('results')).toBeGreaterThan(lastIndex('embedFailed')) // the failure itself re-ranks
       const embedded = h.out.flatMap((m) => (m.type === 'embedded' ? m.vectors.map(([id]) => id) : []))
       expect(embedded).toEqual(['f1', 'f2'])
-      await h.send({ type: 'upsert', items: sixDocs })
+      await h.send({ type: 'upsert', items: sixDocs }) // identical items, already queued
       expect(inner.calls.slice(1).flat()).toEqual(['water one', 'water two', 'rock one', 'rock two'])
+      expect(progressOf(h).at(-1)).toEqual([6, 6])
+    })
+
+    it('retryEmbedding restarts a stalled job without a new upsert', async () => {
+      const embedder = failingOn(1)
+      const h = harness({ embedder, embedBatchSize: 2 })
+      await h.send({ type: 'watch', query: '' })
+      await h.send({ type: 'upsert', items: sixDocs })
+      expect(h.last('embedFailed')).toMatchObject({ done: 0, total: 6 })
+      await h.send({ type: 'retryEmbedding' })
+      expect(progressOf(h).at(-1)).toEqual([6, 6])
+      await h.send({ type: 'watch', query: 'fire' })
+      expect(resultsFor(h, 'fire').at(-1)!.result.ranked.slice(0, 2).map((r) => r.id).sort()).toEqual(['f1', 'f2'])
+    })
+
+    it('a retry sent while the failing batch is in flight restarts once after the failure', async () => {
+      let open = () => {}
+      const gate = new Promise<void>((resolve) => (open = resolve))
+      const calls: string[][] = []
+      const embedder: Embedder = {
+        async embed(texts) {
+          calls.push([...texts])
+          if (calls.length === 1) {
+            await gate
+            throw new Error('offline')
+          }
+          return texts.map(keywordVector)
+        },
+      }
+      const h = harness({ embedder, embedBatchSize: 2 })
+      h.dispatch({ type: 'upsert', items: sixDocs })
+      await vi.waitFor(() => expect(calls).toHaveLength(1))
+      h.dispatch({ type: 'retryEmbedding' })
+      h.dispatch({ type: 'retryEmbedding' })
+      await Promise.resolve()
+      open()
+      await h.runtime.idle()
+      expect(h.last('embedFailed')).toBeUndefined()
+      expect(progressOf(h).at(-1)).toEqual([6, 6])
+      expect(calls.filter((texts) => texts.includes('fire one'))).toHaveLength(2)
+    })
+
+    it('a retry sent during a job that succeeds does not fire on a later failure', async () => {
+      let failing = false
+      const gated = gatedEmbedder()
+      const calls: string[][] = []
+      const embedder: Embedder = {
+        async embed(texts, onProgress) {
+          calls.push([...texts])
+          if (failing) throw new Error('offline')
+          return gated.embed(texts, onProgress)
+        },
+      }
+      const h = harness({ embedder })
+      h.dispatch({ type: 'upsert', items: docs })
+      h.dispatch({ type: 'retryEmbedding' })
+      gated.open()
+      await h.runtime.idle()
+      expect(progressOf(h).at(-1)).toEqual([4, 4])
+      failing = true
+      await h.send({ type: 'upsert', items: [{ id: 'n1', text: 'fire new' }] })
+      expect(h.out.filter((m) => m.type === 'embedFailed')).toHaveLength(1)
+      expect(calls.filter((texts) => texts.includes('fire new'))).toHaveLength(1)
+    })
+
+    it('retryEmbedding with nothing stalled does nothing', async () => {
+      const h = harness()
+      await h.send({ type: 'retryEmbedding' })
+      await h.send({ type: 'upsert', items: docs })
+      const progress = progressOf(h).length
+      const calls = h.embedder.calls.length
+      await h.send({ type: 'retryEmbedding' })
+      expect(progressOf(h)).toHaveLength(progress)
+      expect(h.embedder.calls).toHaveLength(calls)
+    })
+
+    it('retry with a still-broken embedder stalls again with the same counts', async () => {
+      const h = harness({ embedder: fakeEmbedder({ fail: true }), embedBatchSize: 2 })
+      await h.send({ type: 'upsert', items: sixDocs })
+      await h.send({ type: 'retryEmbedding' })
+      const failures = h.out.filter((m) => m.type === 'embedFailed')
+      expect(failures).toHaveLength(2)
+      expect(failures.map((m) => [m.done, m.total])).toEqual([
+        [0, 6],
+        [0, 6],
+      ])
+    })
+
+    it('a later query embed does not end the stall', async () => {
+      const h = harness({ embedder: failingOn(1) })
+      await h.send({ type: 'upsert', items: docs })
+      const failedAt = h.out.findLastIndex((m) => m.type === 'embedFailed')
+      expect(failedAt).toBeGreaterThan(-1)
+      await h.send({ type: 'watch', query: 'fire' })
+      expect(h.last('modelReady')).toBeDefined()
+      expect(h.out.slice(failedAt).some((m) => m.type === 'embedProgress')).toBe(false)
+    })
+
+    it('an item edited during a stall is embedded with its new text on resume', async () => {
+      const embedder = failingOn(1)
+      const h = harness({ embedder, embedBatchSize: 2 })
+      await h.send({ type: 'upsert', items: sixDocs })
+      expect(h.last('embedFailed')!.total).toBe(6)
+      await h.send({ type: 'upsert', items: [{ id: 'f1', text: 'water edited' }] })
+      expect(embedder.calls.slice(1).flat()).toContain('water edited')
+      expect(embedder.calls.slice(1).flat()).not.toContain('fire one')
+      expect(progressOf(h).at(-1)).toEqual([6, 6])
     })
 
     it('re-ranks after the first batch and at the end, but at most every 250 ms in between', async () => {

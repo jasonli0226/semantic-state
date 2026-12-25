@@ -75,6 +75,8 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
   /** Cache writes in flight; only `idle()` waits for them. */
   let writes = new Set<Promise<void>>()
   let model: 'idle' | 'ready' = 'idle'
+  /** A `modelError` was posted since the last `modelReady`: the next successful embed reports the model ready again. */
+  let modelFailed = false
   let requestsAtModelReady = 0
   /** Ids whose current text has no vector yet, in the order they were queued. Drained by the embed job. */
   let pending = new Set<Id>()
@@ -101,7 +103,10 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
       model = 'ready'
       requestsAtModelReady = resourceCount()
       post({ type: 'modelReady' })
+    } else if (modelFailed) {
+      post({ type: 'modelReady' })
     }
+    modelFailed = false
     return result
   }
 
@@ -185,6 +190,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     const added = [...stale].filter((id) => !pending.has(id))
     pending = new Set([...[...pending].filter((id) => !settled.has(id)), ...added])
     progress = { ...progress, total: progress.total + added.length }
+    clearStallIfEmpty() // supplied or cached vectors may have settled every stalled id
     refreshFeatures()
     // Stale ids that were already queued need no new batch; the caller ranks the updated items at once.
     // (No job running means nothing is queued, so new stale ids always land in `added`.)
@@ -278,8 +284,13 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
     rankForJob()
   }
 
-  function failJob(error: unknown) {
+  function modelError(error: unknown) {
+    modelFailed = true
     post({ type: 'modelError', message: errorMessage(error) })
+  }
+
+  function failJob(error: unknown) {
+    modelError(error)
     stallJob('embedder', error)
   }
 
@@ -288,14 +299,20 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
    * completed `embedProgress`: the main thread keeps showing the queued items, now with the failure.
    */
   function stallJob(reason: 'embedder' | 'config', error: unknown) {
-    if (retryOnFail) {
+    job = null
+    if (pending.size === 0) {
+      // Nothing left to retry (removed, or the failure came after the last batch was stored): the job is over.
+      retryOnFail = false
+      post({ type: 'embedProgress', done: progress.total, total: progress.total })
+      progress = { done: 0, total: 0 }
+    } else if (retryOnFail) {
       retryOnFail = false
       startJob()
       return
+    } else {
+      stall = { reason, message: errorMessage(error) }
+      post({ type: 'embedFailed', ...progress, ...stall })
     }
-    job = null
-    stall = { reason, message: errorMessage(error) }
-    post({ type: 'embedFailed', ...progress, ...stall })
     try {
       rankForJob() // show what did get embedded
     } catch (rankError) {
@@ -343,7 +360,7 @@ export function createWorkerRuntime<T>(config: SemanticWorkerConfig<T>, port: Wo
       queryCache.set(query, vector)
       if (config.emitVectors) post({ type: 'queryEmbedded', query, vector })
     } catch (error) {
-      post({ type: 'modelError', message: errorMessage(error) })
+      modelError(error)
     }
     queryEmbeds.delete(query)
     enqueue(() => {

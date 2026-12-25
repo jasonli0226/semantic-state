@@ -721,6 +721,70 @@ describe('worker runtime', () => {
       })
     })
 
+    describe('a failure with nothing left queued', () => {
+      it('ends the job instead of stalling when every item was removed while the failing batch was in flight', async () => {
+        let open = () => {}
+        const gate = new Promise<void>((resolve) => (open = resolve))
+        const calls: string[][] = []
+        const embedder: Embedder = {
+          async embed(texts) {
+            calls.push([...texts])
+            await gate
+            throw new Error('offline')
+          },
+        }
+        const h = harness({ embedder })
+        h.dispatch({ type: 'upsert', items: docs.slice(0, 2) })
+        await vi.waitFor(() => expect(calls).toHaveLength(1))
+        h.dispatch({ type: 'remove', ids: ['a', 'b'] })
+        h.dispatch({ type: 'retryEmbedding' })
+        await Promise.resolve()
+        open()
+        await h.runtime.idle()
+        expect(h.last('embedFailed')).toBeUndefined()
+        const [done, total] = progressOf(h).at(-1)!
+        expect(done).toBe(total)
+        expect(calls).toHaveLength(1) // no embed([]) for an empty queue
+      })
+
+      it('clears a stall when an upsert supplies vectors for every pending item', async () => {
+        const h = harness({ embedder: failingOn(1) })
+        await h.send({ type: 'upsert', items: docs })
+        expect(h.last('embedFailed')).toBeDefined()
+        await h.send({ type: 'upsert', items: docs, vectors: docs.map((d) => [d.id, keywordVector(d.text)] as const) })
+        const [done, total] = progressOf(h).at(-1)!
+        expect(done).toBe(total)
+      })
+
+      it('ends the job when features throws after the last batch is stored', async () => {
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+        try {
+          let featureCalls = 0
+          const h = harness({
+            features: () => {
+              featureCalls++
+              if (featureCalls === 2) throw new Error('bad features') // 1: upsert, 2: applying the only batch
+              return new Map()
+            },
+          })
+          await h.send({ type: 'upsert', items: docs })
+          expect(h.last('embedFailed')).toBeUndefined()
+          expect(progressOf(h).at(-1)).toEqual([4, 4])
+        } finally {
+          consoleError.mockRestore()
+        }
+      })
+    })
+
+    it('reports the model ready again once a retry embeds after a failure', async () => {
+      const h = harness({ embedder: failingOn(2) })
+      await h.send({ type: 'upsert', items: [docs[0]] }) // loads the model
+      await h.send({ type: 'upsert', items: [docs[1]] }) // fails
+      await h.send({ type: 'retryEmbedding' })
+      const modelMessages = h.out.filter((m) => m.type === 'modelReady' || m.type === 'modelError').map((m) => m.type)
+      expect(modelMessages).toEqual(['modelReady', 'modelError', 'modelReady'])
+    })
+
     describe('removing items during a stall', () => {
       const stalled = async () => {
         const h = harness({ embedder: failingOn(1), embedBatchSize: 2 })
